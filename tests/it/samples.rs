@@ -145,6 +145,11 @@ fn the_sqlcl_exports_hold_every_row_and_miss_only_a_commit_in_each_data_file() {
         );
         assert!(report.catalog.is_empty(), "{schema}: {:?}", report.catalog);
         assert!(
+            report.altered_tables.is_empty(),
+            "{schema}: {:?}",
+            report.altered_tables
+        );
+        assert!(
             report.warnings.is_empty(),
             "{schema}: {:?}",
             report.warnings

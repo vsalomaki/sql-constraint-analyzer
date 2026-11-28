@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use crate::dialect::Rules;
 use crate::source::RunAt;
 use crate::statement::{
-    AlterAction, ColumnDef, ConstraintDef, ConstraintKind, ConstraintState, DataType, Expr,
-    Generated, Ident, IndexColumn, Name, Statement,
+    AlterAction, ColumnDef, ConstraintDef, ConstraintKind, ConstraintRef, ConstraintState,
+    DataType, Expr, Generated, Ident, IndexColumn, Name, Statement,
 };
 
 /// Where a statement is in the input: the file's position in the run, where it runs, and its line in that file.
@@ -126,9 +126,23 @@ pub struct Table {
     pub columns: Vec<Column>,
     pub constraints: Vec<Constraint>,
     pub created: Origin,
+    /// An `ALTER TABLE` changed it in a way the catalog doesn't follow.
+    pub unfollowed: bool,
+    /// The last `ALTER TABLE` whose change the catalog also applies to the rows before it: an added column, a
+    /// disabled constraint.
+    pub reshaped_at: Option<RunAt>,
 }
 
 impl Table {
+    /// Whether the catalog may judge a row that runs `at` by a table other than the one the row met.
+    pub fn differs_for(&self, at: RunAt) -> bool {
+        self.unfollowed || self.reshaped_at.is_some_and(|reshaped| at < reshaped)
+    }
+
+    fn reshape(&mut self, at: RunAt) {
+        self.reshaped_at = self.reshaped_at.max(Some(at));
+    }
+
     pub fn column(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
@@ -204,9 +218,17 @@ pub struct Catalog {
     homes: Vec<Option<String>>,
     tables: Vec<Table>,
     by_name: HashMap<String, Vec<TableId>>,
+    /// Every foreign key written between two tables the inputs define, as (parent, child), also one whose parent key
+    /// doesn't resolve.
+    links: Vec<(TableId, TableId)>,
 }
 
 impl Catalog {
+    /// See [`Catalog::links`].
+    pub fn links(&self) -> &[(TableId, TableId)] {
+        &self.links
+    }
+
     pub fn ids(&self) -> impl Iterator<Item = TableId> {
         (0..self.tables.len()).map(TableId)
     }
@@ -361,6 +383,7 @@ impl CatalogBuilder {
                 homes: self.homes,
                 tables: Vec::new(),
                 by_name: HashMap::new(),
+                links: Vec::new(),
             },
             drafts: Vec::new(),
             issues: Vec::new(),
@@ -402,6 +425,164 @@ impl CatalogBuilder {
 struct Draft {
     constraints: Vec<Written>,
     indexes: Vec<(String, Vec<Ident<'static>>, Origin)>,
+}
+
+impl Draft {
+    /// The latest constraint written that `target` names.
+    fn find(&mut self, target: &ConstraintRef) -> Option<&mut Written> {
+        let position = self.position(target)?;
+        self.constraints.get_mut(position)
+    }
+
+    /// Where the latest constraint written that `target` names is.
+    fn position(&self, target: &ConstraintRef) -> Option<usize> {
+        let same = |a: &[Ident<'_>], b: &[Ident<'_>]| {
+            a.iter().map(|i| &i.value).eq(b.iter().map(|i| &i.value))
+        };
+        self.constraints
+            .iter()
+            .rposition(|d| match (target, &d.def.kind) {
+                (ConstraintRef::Named(name), _) => {
+                    d.def.name.as_ref().is_some_and(|n| n.value == name.value)
+                }
+                (ConstraintRef::PrimaryKey, ConstraintKind::PrimaryKey { .. }) => true,
+                (ConstraintRef::Unique(columns), ConstraintKind::Unique { columns: own }) => {
+                    same(columns, own)
+                }
+                _ => false,
+            })
+    }
+}
+
+/// Applies one action of an `ALTER TABLE` to `table`; returns the issue when the catalog doesn't follow it.
+fn apply_alter(
+    rules: &Rules,
+    table: &mut Table,
+    draft: &mut Draft,
+    action: AlterAction,
+    origin: Origin,
+    issues: &mut Vec<Issue>,
+) -> Option<String> {
+    let shown = display(rules, &table.name);
+    match action {
+        AlterAction::AddConstraint(constraint) => {
+            draft.constraints.push(Written::new(constraint, origin));
+            None
+        }
+        AlterAction::AddColumns(columns) => {
+            add_columns(rules, table, draft, columns, origin, issues);
+            table.reshape(origin.run);
+            None
+        }
+        AlterAction::ModifyColumns(items) => {
+            let written = items.into_iter().flat_map(|(_, constraints)| constraints);
+            draft
+                .constraints
+                .extend(written.map(|c| Written::new(c, origin)));
+            None
+        }
+        AlterAction::Identity {
+            column,
+            always,
+            on_null,
+        } => {
+            let followed = match (identity_column(table, &column), always) {
+                (Some(found), Some(always)) => {
+                    found.identity_switches.push((origin.run, always));
+                    found.default_on_null == on_null
+                }
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            (!followed).then(|| {
+                format!(
+                    "ALTER TABLE {shown} MODIFY {} changes its identity: not followed",
+                    column.value
+                )
+            })
+        }
+        AlterAction::DropIdentity(column) => match identity_column(table, &column) {
+            Some(found) => {
+                found.identity_switches.push((origin.run, false));
+                None
+            }
+            None => Some(format!(
+                "ALTER TABLE {shown} MODIFY {} DROP IDENTITY, which isn't an identity column: not followed",
+                column.value
+            )),
+        },
+        AlterAction::ChangeConstraint { target, change } => match draft.find(&target) {
+            Some(declared) => {
+                if change.enabled == Some(true) && !declared.def.state.enabled {
+                    declared.enabled_at = origin;
+                }
+                if change.enabled == Some(false) {
+                    disable(declared, table, origin);
+                }
+                declared.def.state.apply(change);
+                None
+            }
+            None => Some(format!(
+                "constraint {} of {shown} is changed, but no statement adds it",
+                target_text(&target)
+            )),
+        },
+        AlterAction::DropConstraint(target) => match draft.position(&target) {
+            Some(position) => {
+                let dropped = draft.constraints.remove(position);
+                if dropped.def.state.enabled {
+                    table.reshape(origin.run);
+                }
+                None
+            }
+            None => Some(format!(
+                "constraint {} of {shown} is dropped, but no statement adds it",
+                target_text(&target)
+            )),
+        },
+        AlterAction::Nullable(column) => {
+            let not_null = |d: &Written| matches!(&d.def.kind, ConstraintKind::NotNull { column: c } if c.value == column.value);
+            if draft
+                .constraints
+                .iter()
+                .any(|d| d.def.state.enabled && not_null(d))
+            {
+                table.reshape(origin.run);
+            }
+            draft.constraints.retain(|d| !not_null(d));
+            None
+        }
+        AlterAction::Other(text) => Some(format!("ALTER TABLE {shown} {text}: not followed")),
+    }
+}
+
+/// The identity column of `table` named `column`.
+fn identity_column<'t>(table: &'t mut Table, column: &Ident<'_>) -> Option<&'t mut Column> {
+    let position = table.column(&column.value)?;
+    table
+        .columns
+        .get_mut(position)
+        .filter(|c| matches!(c.generated, Some(Generated::Identity { .. })))
+}
+
+/// Disables a constraint. The catalog then holds it disabled for the rows it judged before, too.
+fn disable(declared: &mut Written, table: &mut Table, origin: Origin) {
+    if declared.def.state.enabled {
+        table.reshape(origin.run);
+    }
+    declared.def.state.enabled = false;
+}
+
+/// A constraint reference as an `ALTER TABLE` writes it.
+fn target_text(target: &ConstraintRef) -> String {
+    match target {
+        ConstraintRef::Named(name) => name.value.to_string(),
+        ConstraintRef::PrimaryKey => "PRIMARY KEY".to_owned(),
+        ConstraintRef::Unique(columns) => {
+            let names: Vec<&str> = columns.iter().map(|c| &*c.value).collect();
+            format!("UNIQUE ({})", names.join(", "))
+        }
+    }
 }
 
 /// A constraint as written, with where it was declared and where it last became enabled.
@@ -618,6 +799,8 @@ impl Build {
             columns: Vec::new(),
             constraints: Vec::new(),
             created: origin,
+            unfollowed: false,
+            reshaped_at: None,
         };
         add_columns(
             rules,
@@ -685,90 +868,10 @@ impl Build {
         else {
             return;
         };
-        let shown = display(rules, &table.name);
         for action in actions {
-            match action {
-                AlterAction::AddConstraint(constraint) => {
-                    draft.constraints.push(Written::new(constraint, origin));
-                }
-                AlterAction::AddColumns(columns) => {
-                    add_columns(rules, table, draft, columns, origin, issues);
-                }
-                AlterAction::ModifyColumns(items) => {
-                    for (_, constraints) in items {
-                        draft
-                            .constraints
-                            .extend(constraints.into_iter().map(|c| Written::new(c, origin)));
-                    }
-                }
-                AlterAction::Identity {
-                    column,
-                    always,
-                    on_null,
-                } => {
-                    let found = table
-                        .column(&column.value)
-                        .and_then(|i| table.columns.get_mut(i))
-                        .filter(|c| matches!(c.generated, Some(Generated::Identity { .. })));
-                    let followed = match (found, always) {
-                        (Some(found), Some(always)) => {
-                            found.identity_switches.push((origin.run, always));
-                            found.default_on_null == on_null
-                        }
-                        (Some(_), None) => true,
-                        (None, _) => false,
-                    };
-                    if !followed {
-                        issues.push(Issue {
-                            origin,
-                            message: format!(
-                                "ALTER TABLE {shown} MODIFY {} changes its identity: not followed",
-                                column.value
-                            ),
-                        });
-                    }
-                }
-                AlterAction::DropIdentity(column) => {
-                    let found = table
-                        .column(&column.value)
-                        .and_then(|i| table.columns.get_mut(i))
-                        .filter(|c| matches!(c.generated, Some(Generated::Identity { .. })));
-                    if let Some(found) = found {
-                        found.identity_switches.push((origin.run, false));
-                    } else {
-                        issues.push(Issue {
-                            origin,
-                            message: format!(
-                                "ALTER TABLE {shown} MODIFY {} DROP IDENTITY, which isn't an identity column: not followed",
-                                column.value
-                            ),
-                        });
-                    }
-                }
-                AlterAction::ChangeConstraint { name, change } => {
-                    let found = draft
-                        .constraints
-                        .iter_mut()
-                        .find(|d| d.def.name.as_ref().is_some_and(|n| n.value == name.value));
-                    if let Some(declared) = found {
-                        if change.enabled == Some(true) && !declared.def.state.enabled {
-                            declared.enabled_at = origin;
-                        }
-                        declared.def.state.apply(change);
-                    } else {
-                        issues.push(Issue {
-                            origin,
-                            message: format!(
-                                "constraint {} of {shown} is changed, but no statement adds it",
-                                name.value
-                            ),
-                        });
-                    }
-                }
-                AlterAction::Other(text) => issues.push(Issue {
-                    origin,
-                    message: format!("ALTER TABLE {shown} {text}: not followed"),
-                }),
+            if let Some(message) = apply_alter(rules, table, draft, action, origin, issues) {
+                table.unfollowed = true;
+                issues.push(Issue { origin, message });
             }
         }
     }
@@ -934,6 +1037,7 @@ impl Build {
         let rules = self.catalog.rules;
         let kind = match self.catalog.resolve(&parent, origin.file) {
             Lookup::Found(id) => {
+                self.catalog.links.push((id, TableId(index)));
                 let table = self.catalog.table(id)?;
                 match parent_key(rules, id, table, parent_columns.as_deref(), &child) {
                     Ok(kind) => kind,

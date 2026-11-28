@@ -1,4 +1,4 @@
--- Rows planted after hr_populate.sql, and a table with a virtual key and an identity column; ../expected.json lists what they break.
+-- Rows planted after hr_populate.sql, a table with a virtual key and an identity column, and one whose constraints ALTER TABLE drops and enables; ../expected.json lists what they break.
 INSERT INTO job_history VALUES (200, TO_DATE('01-07-2012', 'dd-MM-yyyy'), TO_DATE('31-12-2013', 'dd-MM-yyyy'), 'AD_ASST', 10);
 INSERT INTO employees VALUES (300, 'Sam', 'Kingsley', 'SKING', NULL, TO_DATE('01-03-2020', 'dd-MM-yyyy'), 'IT_PROG', 5000, NULL, 103, 60);
 INSERT INTO employees VALUES (301, 'Dana', 'Nowhere', 'DNOWHERE', NULL, TO_DATE('01-03-2020', 'dd-MM-yyyy'), 'IT_PROG', 5000, NULL, 103, 999);
@@ -12,4 +12,13 @@ INSERT INTO badges (employee_id, code) VALUES (100, 'b2');
 INSERT INTO badges VALUES (DEFAULT, 101, 'a1', DEFAULT);
 INSERT INTO badges (badge_id, employee_id, code) VALUES (7, 102, 'c3');
 INSERT INTO badges (employee_id, code, code_uc) VALUES (103, 'd4', 'D4');
+CREATE TABLE tags (tag_id NUMBER CONSTRAINT tags_pk PRIMARY KEY, code VARCHAR2(10) UNIQUE, label VARCHAR2(20) NOT NULL, kind VARCHAR2(10));
+ALTER TABLE tags DROP CONSTRAINT tags_pk;
+ALTER TABLE tags DROP UNIQUE (code);
+ALTER TABLE tags MODIFY (label NULL);
+ALTER TABLE tags ADD CONSTRAINT tags_kind_uk UNIQUE (kind) DISABLE;
+ALTER TABLE tags ENABLE VALIDATE UNIQUE (kind);
+INSERT INTO tags VALUES (1, 'a', 'one', 'x');
+INSERT INTO tags VALUES (1, 'a', NULL, 'y');
+INSERT INTO tags VALUES (2, 'b', 'two', 'x');
 COMMIT;

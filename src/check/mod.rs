@@ -13,7 +13,9 @@ use std::path::{Component, Path, PathBuf};
 pub use order::{Ordered, dependency_order};
 pub use structure::{Row, StructureError, resolve_row};
 
-use crate::catalog::{Catalog, CatalogBuilder, CreatedTwice, Issue, Kind, Lookup, Origin, Parent};
+use crate::catalog::{
+    Catalog, CatalogBuilder, CreatedTwice, Issue, Kind, Lookup, Origin, Parent, Table, TableId,
+};
 use crate::dialect::{DialectId, ParseMemo, Pass, Runner};
 use crate::finding::{Finding, FindingKind};
 use crate::input::{self, InputError, InputFile, Role, RunPlan, Segment, Unit};
@@ -127,6 +129,9 @@ pub struct Report {
     /// Tables that may hold a row the database rejects for a constraint the check couldn't decide (a foreign key, or a
     /// key or NOT NULL over a virtual column): a duplicate there may rest on a row that isn't there.
     pub undecided_tables: BTreeSet<String>,
+    /// Tables with a row the check judged by another table than the row met, after an `ALTER TABLE` it doesn't
+    /// follow or one it applies to earlier rows too, and every table below or beside one: no finding there is sure.
+    pub altered_tables: BTreeSet<String>,
 }
 
 impl Report {
@@ -135,6 +140,7 @@ impl Report {
         self.referenced_rows = holders.rows;
         self.uncertain_tables = holders.uncertain;
         self.undecided_tables = holders.undecided;
+        self.altered_tables = holders.altered;
     }
 }
 
@@ -209,6 +215,20 @@ pub fn is_removed(cuts: &[Span], span: Span) -> bool {
         .checked_sub(1)
         .and_then(|i| cuts.get(i))
         .is_some_and(|c| span.end <= c.end)
+}
+
+/// The table `row`, in the file at `file`, met when the catalog may hold it otherwise than a row that runs `at` met it.
+fn altered<'c>(
+    catalog: &'c Catalog,
+    row: &InsertRow,
+    file: usize,
+    at: RunAt,
+) -> Option<(TableId, &'c Table)> {
+    let Lookup::Found(id) = catalog.resolve(&row.table, file) else {
+        return None;
+    };
+    let table = catalog.table(id).filter(|t| t.differs_for(at))?;
+    Some((id, table))
 }
 
 /// Reads the values at the sorted `spans` as NULL.
@@ -409,6 +429,7 @@ pub fn run_without(
                     let file = names.get(index).map_or("", String::as_str);
                     let mut matched = Vec::with_capacity(inserted.len());
                     let mut rejected = false;
+                    let mut unmatched = Vec::new();
                     for row in &inserted {
                         if is_removed(cuts, row.span) {
                             if let Lookup::Found(table) = catalog.resolve(&row.table, index) {
@@ -417,19 +438,18 @@ pub fn run_without(
                             continue;
                         }
                         count += 1;
-                        let at = rows::At {
-                            file: index,
-                            run: RunAt {
-                                offset: row.span.start,
-                                ..origin.run
-                            },
-                            line: row.line,
-                        };
+                        let at = rows::At::row(index, origin.run, row);
                         open.add(catalog, row, index, file);
                         match structure::resolve_loaded(catalog, row, index, at.run, reference) {
                             Ok(resolved) => matched.push((resolved, row, at)),
                             Err(error) => {
-                                rejected |= error.rejects();
+                                // A row that met a table other than the catalog holds proves no rejection.
+                                if let Some((id, table)) = altered(catalog, row, index, at.run) {
+                                    checker.met(id, table, at.run, reference);
+                                    unmatched.push(id);
+                                } else {
+                                    rejected |= error.rejects();
+                                }
                                 let finding = error.finding(catalog, row, file, index);
                                 checker.structure(finding, reference);
                             }
@@ -437,7 +457,7 @@ pub fn run_without(
                     }
                     // The database rejects the whole statement, so none of its rows exists.
                     if !rejected {
-                        checker.statement(&matched, options.encoding, reference);
+                        checker.statement(&matched, &unmatched, options.encoding, reference);
                     }
                 }
                 Statement::Skipped(Skip::NotFollowed(what)) => {

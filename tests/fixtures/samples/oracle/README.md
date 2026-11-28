@@ -28,5 +28,7 @@ key and a NULL in a NOT NULL column in each schema, a missing department in HR (
 it. In HR, an `INSERT ALL` writes two regions and a country with a column COUNTRIES doesn't have: Oracle rejects the
 whole statement, so the country after it has no region, and the region after that is no duplicate. HR's plants
 also create BADGES, with a `GENERATED ALWAYS` identity column and a unique key over a virtual column: Oracle loads
-the rows that leave both to it, which `sqlca` checks as unverifiable, and rejects the two that give one a value. A
-duplicate's first row is a line of a populate script, so a new sample commit can move it.
+the rows that leave both to it, which `sqlca` checks as unverifiable, and rejects the two that give one a value. Then
+TAGS loses its primary key, a unique key and a NOT NULL to `ALTER TABLE`, and gets a key enabled by its column, before
+its rows: Oracle keeps the rows those constraints would have rejected, and rejects only the duplicate of the enabled
+key. A duplicate's first row is a line of a populate script, so a new sample commit can move it.

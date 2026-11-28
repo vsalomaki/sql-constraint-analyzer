@@ -147,6 +147,14 @@ pub struct ConstraintDef {
     pub state: ConstraintState,
 }
 
+/// A constraint an `ALTER TABLE` changes or drops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstraintRef {
+    Named(Ident<'static>),
+    PrimaryKey,
+    Unique(Vec<Ident<'static>>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
     pub name: Ident<'static>,
@@ -185,11 +193,15 @@ pub enum AlterAction {
     },
     /// `MODIFY col DROP IDENTITY`: the column takes the values rows give it from here on.
     DropIdentity(Ident<'static>),
-    /// `ENABLE` / `DISABLE` / `MODIFY CONSTRAINT name …`: what changes in a constraint's state.
+    /// `ENABLE` / `DISABLE` / `MODIFY` a constraint: what changes in its state.
     ChangeConstraint {
-        name: Ident<'static>,
+        target: ConstraintRef,
         change: StateChange,
     },
+    /// `DROP CONSTRAINT name`, `DROP PRIMARY KEY`, `DROP UNIQUE (columns)`.
+    DropConstraint(ConstraintRef),
+    /// `MODIFY (col NULL)`: the column's NOT NULL constraints go.
+    Nullable(Ident<'static>),
     /// Anything else, as written: storage, renames, drops.
     Other(String),
 }
