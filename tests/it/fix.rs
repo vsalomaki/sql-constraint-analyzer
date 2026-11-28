@@ -1135,6 +1135,149 @@ fn a_duplicate_where_a_row_may_not_exist_is_left_for_review() {
     }
 }
 
+/// Each case: a script with an `ALTER TABLE` the check doesn't follow, or one whose change it also applies to the
+/// rows before it. The database keeps the rows the check finds fault with.
+const ALTERED: [(&str, &str); 14] = [
+    (
+        "an ALTER TABLE the parser can't read",
+        "CREATE TABLE T (ID NUMBER PRIMARY KEY, FLAG CHAR(1) NOT NULL);\nINSERT INTO T VALUES (1, NULL);\n\
+         ALTER TABLE T MODIFY (FLAG NULL;\nINSERT INTO T VALUES (2, NULL);\n",
+    ),
+    (
+        "a foreign key whose parent key a later statement drops",
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY);\n\
+         CREATE TABLE C (ID NUMBER PRIMARY KEY, P_ID NUMBER REFERENCES P);\n\
+         INSERT INTO C VALUES (1, 999);\nALTER TABLE P DROP PRIMARY KEY CASCADE;\nALTER TABLE P DROP PRIMARY KEY;\n\
+         INSERT INTO C VALUES (1, 999);\n",
+    ),
+    (
+        "a key dropped with the foreign keys on it",
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY);\n\
+         CREATE TABLE C (ID NUMBER PRIMARY KEY, P_ID NUMBER REFERENCES P);\n\
+         INSERT INTO C VALUES (1, 999);\nALTER TABLE P DROP PRIMARY KEY CASCADE;\nINSERT INTO C VALUES (1, 999);\n",
+    ),
+    (
+        "a primary key dropped with the index it was given",
+        "CREATE TABLE T (ID NUMBER);\nCREATE UNIQUE INDEX T_I ON T (ID);\n\
+         ALTER TABLE T ADD PRIMARY KEY (ID) USING INDEX T_I;\nALTER TABLE T DROP PRIMARY KEY DROP INDEX;\n\
+         INSERT INTO T VALUES (1);\nINSERT INTO T VALUES (1);\n",
+    ),
+    (
+        "a primary key dropped with its index kept",
+        "CREATE TABLE T (ID NUMBER PRIMARY KEY, CODE VARCHAR2(5) UNIQUE);\n\
+         ALTER TABLE T DROP PRIMARY KEY KEEP INDEX;\nINSERT INTO T VALUES (1, 'a');\n\
+         INSERT INTO T VALUES (1, 'b');\nINSERT INTO T VALUES (2, 'b');\n",
+    ),
+    (
+        "a NOT NULL made nullable after a row it rejected",
+        "CREATE TABLE T (ID NUMBER PRIMARY KEY, FLAG CHAR(1) NOT NULL);\n\
+         INSERT INTO T VALUES (1, NULL);\nALTER TABLE T MODIFY (FLAG NULL);\nINSERT INTO T VALUES (1, 'Y');\n",
+    ),
+    (
+        "a renamed column",
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY, NM VARCHAR2(9));\nCREATE TABLE C (P_ID NUMBER REFERENCES P);\n\
+         INSERT INTO P VALUES (1, 'x');\nALTER TABLE P RENAME COLUMN NM TO NAME;\n\
+         INSERT INTO P (ID, NAME) VALUES (2, 'y');\nINSERT INTO C VALUES (2);\n",
+    ),
+    (
+        "a dropped column",
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY, X NUMBER);\nCREATE TABLE C (P_ID NUMBER REFERENCES P);\n\
+         INSERT INTO P VALUES (1, 0);\nALTER TABLE P DROP COLUMN X;\nINSERT INTO P VALUES (2);\n\
+         INSERT INTO C VALUES (2);\n",
+    ),
+    (
+        "a column added after rows",
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY);\nCREATE TABLE C (P_ID NUMBER REFERENCES P);\n\
+         INSERT INTO P VALUES (1);\nALTER TABLE P ADD (X NUMBER);\nINSERT INTO P VALUES (2, 0);\n\
+         INSERT INTO C VALUES (1);\n",
+    ),
+    (
+        "a NOT NULL disabled after a row it rejected",
+        "CREATE TABLE T (ID NUMBER PRIMARY KEY, V NUMBER CONSTRAINT T_NN NOT NULL);\n\
+         INSERT INTO T VALUES (1, NULL);\nALTER TABLE T DISABLE CONSTRAINT T_NN;\nINSERT INTO T VALUES (1, 7);\n",
+    ),
+    (
+        "a key dropped after a row it rejected",
+        "CREATE TABLE T (ID NUMBER CONSTRAINT T_PK PRIMARY KEY, CODE VARCHAR2(5) UNIQUE);\n\
+         INSERT INTO T VALUES (1, 'a');\nINSERT INTO T VALUES (1, 'b');\nALTER TABLE T DROP CONSTRAINT T_PK;\n\
+         INSERT INTO T VALUES (2, 'b');\n",
+    ),
+    (
+        "a key disabled with the foreign keys on it",
+        "CREATE TABLE P (ID NUMBER CONSTRAINT P_PK PRIMARY KEY);\n\
+         CREATE TABLE C (P_ID NUMBER CONSTRAINT C_FK REFERENCES P);\n\
+         ALTER TABLE P DISABLE CONSTRAINT P_PK CASCADE;\nINSERT INTO P VALUES (1);\nINSERT INTO C VALUES (5);\n",
+    ),
+    (
+        "an INSERT ALL into a renamed column",
+        "CREATE TABLE A (ID NUMBER PRIMARY KEY, NM VARCHAR2(9));\nCREATE TABLE B (ID NUMBER PRIMARY KEY);\n\
+         CREATE TABLE D (B_ID NUMBER REFERENCES B);\nALTER TABLE A RENAME COLUMN NM TO NAME;\n\
+         INSERT ALL INTO A (ID, NAME) VALUES (1, 'x') INTO B VALUES (7) SELECT 1 FROM DUAL;\n\
+         INSERT INTO B VALUES (8);\nINSERT INTO D VALUES (7);\n",
+    ),
+    (
+        "an INSERT ALL beside an altered table",
+        "CREATE TABLE A (ID NUMBER PRIMARY KEY, NM VARCHAR2(9));\nCREATE TABLE B (ID NUMBER PRIMARY KEY);\n\
+         ALTER TABLE A MODIFY (NM DEFAULT 'x');\n\
+         INSERT ALL INTO A (ID, NOPE) VALUES (1, 'x') INTO B VALUES (7) SELECT 1 FROM DUAL;\n\
+         INSERT INTO B VALUES (7);\n",
+    ),
+];
+
+#[test]
+fn findings_after_an_alter_the_check_cant_apply_to_every_row_are_left_for_review() {
+    for (case, sql) in ALTERED {
+        for policy in [Policy::default(), keep_last()] {
+            let (_dir, _, report) =
+                fix_scripts(&[("t.sql", sql)], &Options::default(), policy, false);
+            assert!(report.removed.is_empty(), "{case}: {:?}", report.removed);
+            assert!(
+                report.left.iter().all(|l| l.why.contains("ALTER TABLE")),
+                "{case}: {:?}",
+                report.left
+            );
+        }
+    }
+}
+
+/// `CASCADE` also disables the foreign keys on the key, which the check doesn't follow: a child is left for review,
+/// also when its parent's rows are only in a reference file.
+#[test]
+fn a_cascade_reaches_below_a_table_with_only_reference_rows() {
+    let (_dir, _, report) = fix_scripts(
+        &[
+            (
+                "a_ddl.sql",
+                "CREATE TABLE P (ID NUMBER CONSTRAINT P_PK PRIMARY KEY);\n\
+                 CREATE TABLE C (P_ID NUMBER REFERENCES P);\nALTER TABLE P DISABLE CONSTRAINT P_PK CASCADE;\n",
+            ),
+            ("ref/p.sql", "INSERT INTO P VALUES (1);\n"),
+            (
+                "c.sql",
+                "INSERT INTO C VALUES (1);\nINSERT INTO C VALUES (5);\n",
+            ),
+        ],
+        &Options::default(),
+        Policy::default(),
+        false,
+    );
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+}
+
+/// Constraints disabled before any row and enabled after the load leave every row as the catalog holds it: the fix
+/// still acts.
+#[test]
+fn a_constraint_disabled_before_the_rows_leaves_them_fixable() {
+    let (_dir, _, report) = fix_sql(
+        "CREATE TABLE T (ID NUMBER CONSTRAINT T_PK PRIMARY KEY);\nALTER TABLE T DISABLE CONSTRAINT T_PK;\n\
+         INSERT INTO T VALUES (1);\nINSERT INTO T VALUES (1);\nALTER TABLE T ENABLE NOVALIDATE CONSTRAINT T_PK;\n\
+         INSERT INTO T VALUES (2);\nINSERT INTO T VALUES (2);\n",
+    );
+    let removed: Vec<u64> = report.removed.iter().map(|r| r.line).collect();
+    assert_eq!(removed, [7]);
+    assert!(report.left.is_empty(), "{:?}", report.left);
+}
+
 /// Only duplicates wait: a missing parent the check is sure of goes, below an undecided row too, and a duplicate in
 /// a table nothing undecided reaches is fixed.
 #[test]

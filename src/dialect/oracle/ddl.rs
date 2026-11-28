@@ -5,9 +5,9 @@ use super::cursor::{Cursor, words};
 use super::lex::TokenKind;
 use crate::source::{Encoding, Piece, PieceKind};
 use crate::statement::{
-    AlterAction, ColumnDef, ConstraintDef, ConstraintKind, ConstraintState, DataType, Decimal,
-    Expr, Generated, Ident, IndexColumn, Name, ParseError, Skip, StateChange, Statement,
-    TypeFamily,
+    AlterAction, ColumnDef, ConstraintDef, ConstraintKind, ConstraintRef, ConstraintState,
+    DataType, Decimal, Expr, Generated, Ident, IndexColumn, Name, ParseError, Skip, StateChange,
+    Statement, TypeFamily,
 };
 
 /// The statement a table or index DDL piece makes, or `None` when the piece is something else.
@@ -595,24 +595,39 @@ fn skip_index_clause(c: &mut Cursor) -> Result<(), ParseError> {
 
 fn alter_table(c: &mut Cursor) -> Result<Statement<'static>, ParseError> {
     let table = c.name("a table name").map(Name::into_owned)?;
+    let start = c.pos();
+    let actions = alter_actions(c).unwrap_or_else(|_| {
+        // The statement still changes the table, so it is kept as written rather than lost.
+        while c.bump().is_some() {}
+        vec![AlterAction::Other(c.text(start, c.pos()))]
+    });
+    Ok(Statement::AlterTable { table, actions })
+}
+
+fn alter_actions(c: &mut Cursor) -> Result<Vec<AlterAction>, ParseError> {
     let mut actions = Vec::new();
     while !c.at_end() {
         let start = c.pos();
         if c.at_word("ADD") && !ADD_OTHER.iter().any(|w| c.word_at(1, w)) {
             c.bump();
             add(c, &mut actions)?;
-        } else if c.eat_words(&["MODIFY", "CONSTRAINT"]) {
-            let name = c.ident("a constraint name").map(Ident::into_owned)?;
-            let change = constraint_state(c)?.into_change();
-            actions.push(AlterAction::ChangeConstraint { name, change });
         } else if c.at_word("MODIFY")
-            && !c.at_words(&["MODIFY", "PRIMARY"])
-            && !c.at_words(&["MODIFY", "UNIQUE"])
+            && ["CONSTRAINT", "PRIMARY", "UNIQUE"]
+                .iter()
+                .any(|w| c.word_at(1, w))
         {
             c.bump();
+            let Some(target) = constraint_ref(c)? else {
+                return Err(c.expected("a constraint"));
+            };
+            let change = constraint_state(c)?.into_change();
+            actions.push(AlterAction::ChangeConstraint { target, change });
+        } else if c.eat_word("MODIFY") {
             modify(c, start, &mut actions)?;
-        } else if let Some(action) = enable_constraint(c)? {
-            actions.push(action);
+        } else if let Some(changes) = enable_constraint(c)? {
+            actions.extend(changes);
+        } else if let Some(dropped) = drop_constraint(c)? {
+            actions.push(dropped);
         } else {
             while c.bump().is_some() {}
             actions.push(AlterAction::Other(c.text(start, c.pos())));
@@ -621,7 +636,7 @@ fn alter_table(c: &mut Cursor) -> Result<Statement<'static>, ParseError> {
     if actions.is_empty() {
         return Err(c.expected("an `ALTER TABLE` action"));
     }
-    Ok(Statement::AlterTable { table, actions })
+    Ok(actions)
 }
 
 /// `ADD` clauses that add neither columns nor constraints.
@@ -661,24 +676,37 @@ fn add(c: &mut Cursor, actions: &mut Vec<AlterAction>) -> Result<(), ParseError>
     Ok(())
 }
 
-/// `MODIFY` columns: the constraints they gain, and the identity they set or drop. Anything else a modification does
-/// (a type, a default, `NULL`) isn't followed, so such a `MODIFY` is kept as written; its identity changes still count.
+/// `MODIFY` columns: the constraints they gain or lose (`NULL`), and the identity they set or drop. Anything else a
+/// modification does (a type, a default) isn't followed, so such a `MODIFY` is also kept as written.
 fn modify(c: &mut Cursor, start: usize, actions: &mut Vec<AlterAction>) -> Result<(), ParseError> {
     let parenthesized = c.eat_punct(b'(');
     let mut items = Vec::new();
-    let mut identities = Vec::new();
+    let mut changes = Vec::new();
     let mut followed = true;
     loop {
         let column = c.ident("a column name").map(Ident::into_owned)?;
         let mut constraints = Vec::new();
         while !c.at_item_end() {
             if c.eat_words(&["DROP", "IDENTITY"]) {
-                identities.push(AlterAction::DropIdentity(column.clone()));
+                changes.push(AlterAction::DropIdentity(column.clone()));
+                continue;
+            }
+            if c.eat_word("NULL") {
+                changes.push(AlterAction::Nullable(column.clone()));
+                continue;
+            }
+            if c.eat_word("DEFAULT") {
+                if c.eat_words(&["ON", "NULL"]) {
+                    c.eat_words(&["FOR", "INSERT", "ONLY"]);
+                    c.eat_words(&["FOR", "INSERT", "AND", "UPDATE"]);
+                }
+                default_value(c)?;
+                followed = false;
                 continue;
             }
             if c.eat_word("GENERATED") {
                 match generated_identity(c)? {
-                    Some(identity) => identities.push(AlterAction::Identity {
+                    Some(identity) => changes.push(AlterAction::Identity {
                         column: column.clone(),
                         always: identity.always,
                         on_null: identity.on_null,
@@ -715,17 +743,52 @@ fn modify(c: &mut Cursor, start: usize, actions: &mut Vec<AlterAction>) -> Resul
     if parenthesized {
         c.expect_punct(b')')?;
     }
-    if followed {
-        actions.push(AlterAction::ModifyColumns(items));
-    } else {
+    actions.push(AlterAction::ModifyColumns(items));
+    actions.extend(changes);
+    if !followed {
         actions.push(AlterAction::Other(c.text(start, c.pos())));
     }
-    actions.extend(identities);
     Ok(())
 }
 
-/// `ENABLE|DISABLE [VALIDATE|NOVALIDATE] CONSTRAINT name …`; `None` when the cursor isn't at one.
-fn enable_constraint(c: &mut Cursor) -> Result<Option<AlterAction>, ParseError> {
+/// `CONSTRAINT name`, `PRIMARY KEY` or `UNIQUE (columns)`; `None` when the cursor is at none of them.
+fn constraint_ref(c: &mut Cursor) -> Result<Option<ConstraintRef>, ParseError> {
+    Ok(if c.eat_word("CONSTRAINT") {
+        Some(ConstraintRef::Named(
+            c.ident("a constraint name").map(Ident::into_owned)?,
+        ))
+    } else if c.eat_words(&["PRIMARY", "KEY"]) {
+        Some(ConstraintRef::PrimaryKey)
+    } else if c.eat_word("UNIQUE") {
+        Some(ConstraintRef::Unique(column_list(c)?))
+    } else {
+        None
+    })
+}
+
+/// `DROP CONSTRAINT name`, `DROP PRIMARY KEY` or `DROP UNIQUE (columns)`. `CASCADE` also drops the foreign keys on it,
+/// and `KEEP INDEX` or `DROP INDEX` decides what happens to the unique index behind it, which the catalog doesn't
+/// track: such a drop isn't followed at all, so the key and the foreign keys on it stay. `None` when the cursor isn't
+/// at one.
+fn drop_constraint(c: &mut Cursor) -> Result<Option<AlterAction>, ParseError> {
+    let start = c.pos();
+    if !c.eat_word("DROP") {
+        return Ok(None);
+    }
+    let Some(target) = constraint_ref(c)? else {
+        c.restore(start);
+        return Ok(None);
+    };
+    c.eat_word("ONLINE");
+    if c.at_word("CASCADE") || c.at_words(&["KEEP", "INDEX"]) || c.at_words(&["DROP", "INDEX"]) {
+        while c.bump().is_some() {}
+        return Ok(Some(AlterAction::Other(c.text(start, c.pos()))));
+    }
+    Ok(Some(AlterAction::DropConstraint(target)))
+}
+
+/// `ENABLE|DISABLE [VALIDATE|NOVALIDATE]` a constraint (see [`constraint_ref`]); `None` when the cursor isn't at one.
+fn enable_constraint(c: &mut Cursor) -> Result<Option<Vec<AlterAction>>, ParseError> {
     let start = c.pos();
     let enabled = if c.eat_word("ENABLE") {
         true
@@ -741,21 +804,25 @@ fn enable_constraint(c: &mut Cursor) -> Result<Option<AlterAction>, ParseError> 
     } else {
         None
     };
-    if !c.eat_word("CONSTRAINT") {
+    let Some(target) = constraint_ref(c)? else {
         c.restore(start);
         return Ok(None);
-    }
-    let name = c.ident("a constraint name").map(Ident::into_owned)?;
+    };
+    let mut unfollowed = None;
     loop {
         if c.eat_words(&["USING", "INDEX"]) {
             skip_index_clause(c)?;
         } else if c.eat_words(&["EXCEPTIONS", "INTO"]) {
             c.name("an exceptions table").map(Name::into_owned)?;
-        } else if c.at_word("CASCADE") {
-            // `CASCADE` also disables the foreign keys that depend on this key.
+        } else if c.at_word("CASCADE")
+            || c.at_words(&["KEEP", "INDEX"])
+            || c.at_words(&["DROP", "INDEX"])
+        {
+            // `CASCADE` also disables the foreign keys on this key, and the catalog doesn't track which unique index
+            // backs a key, so it can't tell what keeping or dropping one leaves enforced.
             while c.bump().is_some() {}
-            return Ok(Some(AlterAction::Other(c.text(start, c.pos()))));
-        } else if !(c.eat_words(&["KEEP", "INDEX"]) || c.eat_words(&["DROP", "INDEX"])) {
+            unfollowed = Some(AlterAction::Other(c.text(start, c.pos())));
+        } else {
             break;
         }
     }
@@ -764,10 +831,13 @@ fn enable_constraint(c: &mut Cursor) -> Result<Option<AlterAction>, ParseError> 
         validated,
         initially_deferred: None,
     };
-    Ok(Some(AlterAction::ChangeConstraint {
-        name,
+    let change = AlterAction::ChangeConstraint {
+        target,
         change: written.into_change(),
-    }))
+    };
+    Ok(Some(
+        [Some(change), unfollowed].into_iter().flatten().collect(),
+    ))
 }
 
 fn create_index(c: &mut Cursor, unique: bool) -> Result<Statement<'static>, ParseError> {
@@ -1304,7 +1374,7 @@ mod tests {
         assert_eq!(
             actions("ALTER TABLE T ENABLE NOVALIDATE CONSTRAINT \"F\" EXCEPTIONS INTO E"),
             [AlterAction::ChangeConstraint {
-                name: q("F"),
+                target: ConstraintRef::Named(q("F")),
                 change: StateChange {
                     enabled: Some(true),
                     validated: Some(false),
@@ -1313,9 +1383,9 @@ mod tests {
             }]
         );
         assert_eq!(
-            actions("ALTER TABLE T DISABLE CONSTRAINT F KEEP INDEX"),
+            actions("ALTER TABLE T DISABLE CONSTRAINT F EXCEPTIONS INTO E"),
             [AlterAction::ChangeConstraint {
-                name: id("F", false),
+                target: ConstraintRef::Named(id("F", false)),
                 change: StateChange {
                     enabled: Some(false),
                     validated: Some(false),
@@ -1326,7 +1396,7 @@ mod tests {
         assert_eq!(
             actions("ALTER TABLE T MODIFY CONSTRAINT F INITIALLY IMMEDIATE"),
             [AlterAction::ChangeConstraint {
-                name: id("F", false),
+                target: ConstraintRef::Named(id("F", false)),
                 change: StateChange {
                     enabled: None,
                     validated: None,
@@ -1335,19 +1405,108 @@ mod tests {
             }]
         );
         for other in [
-            "ALTER TABLE T MODIFY (A NULL)",
-            "ALTER TABLE T MODIFY (A DEFAULT 5)",
-            "ALTER TABLE T DROP CONSTRAINT F",
             "ALTER TABLE T ENABLE ROW MOVEMENT",
             "ALTER TABLE T ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
-            "ALTER TABLE T MODIFY PRIMARY KEY DISABLE",
-            "ALTER TABLE T DISABLE CONSTRAINT T_PK CASCADE",
         ] {
             assert!(
                 matches!(actions(other).as_slice(), [AlterAction::Other(_)]),
                 "{other}"
             );
         }
+    }
+
+    /// The forms that drop, relax or name a constraint by its kind are followed; a `DEFAULT`, a `CASCADE`,
+    /// `KEEP INDEX` and `DROP INDEX` aren't, so they also keep the statement as written.
+    #[test]
+    fn alter_table_drops_and_relaxes_constraints() {
+        let actions = |text: &str| {
+            let Statement::AlterTable { actions, .. } = parse(text) else {
+                panic!("not an ALTER TABLE");
+            };
+            actions
+        };
+        let disabled = StateChange {
+            enabled: Some(false),
+            validated: Some(false),
+            initially_deferred: None,
+        };
+        let unique = || ConstraintRef::Unique(vec![id("CODE", false), id("N", false)]);
+        assert_eq!(
+            actions("ALTER TABLE T DROP CONSTRAINT F ONLINE"),
+            [AlterAction::DropConstraint(ConstraintRef::Named(id(
+                "F", false
+            )))]
+        );
+        for unfollowed in [
+            "ALTER TABLE T DROP CONSTRAINT F KEEP INDEX",
+            "ALTER TABLE T DROP PRIMARY KEY DROP INDEX",
+            "ALTER TABLE T DROP CONSTRAINT T_PK CASCADE",
+            // What the parser can't read on a named table still changes it.
+            "ALTER TABLE T ADD CONSTRAINT X",
+            "ALTER TABLE T MODIFY (FLAG NULL",
+        ] {
+            assert!(
+                matches!(actions(unfollowed).as_slice(), [AlterAction::Other(_)]),
+                "{unfollowed}"
+            );
+        }
+        for index in [
+            "ALTER TABLE T DISABLE CONSTRAINT F KEEP INDEX",
+            "ALTER TABLE T DISABLE CONSTRAINT F DROP INDEX",
+        ] {
+            assert!(
+                matches!(
+                    actions(index).as_slice(),
+                    [AlterAction::ChangeConstraint { .. }, AlterAction::Other(_)]
+                ),
+                "{index}"
+            );
+        }
+        assert_eq!(
+            actions("ALTER TABLE T DROP PRIMARY KEY"),
+            [AlterAction::DropConstraint(ConstraintRef::PrimaryKey)]
+        );
+        assert_eq!(
+            actions("ALTER TABLE T DROP UNIQUE (CODE, N)"),
+            [AlterAction::DropConstraint(unique())]
+        );
+        assert_eq!(
+            actions("ALTER TABLE T DISABLE UNIQUE (CODE, N)"),
+            [AlterAction::ChangeConstraint {
+                target: unique(),
+                change: disabled,
+            }]
+        );
+        assert!(matches!(
+            actions("ALTER TABLE T MODIFY PRIMARY KEY DISABLE").as_slice(),
+            [AlterAction::ChangeConstraint {
+                target: ConstraintRef::PrimaryKey,
+                ..
+            }]
+        ));
+        assert_eq!(
+            actions("ALTER TABLE T MODIFY (A NULL)"),
+            [
+                AlterAction::ModifyColumns(vec![(id("A", false), vec![])]),
+                AlterAction::Nullable(id("A", false))
+            ]
+        );
+        assert!(matches!(
+            actions("ALTER TABLE T DISABLE CONSTRAINT T_PK CASCADE").as_slice(),
+            [
+                AlterAction::ChangeConstraint { change, .. },
+                AlterAction::Other(_)
+            ] if *change == disabled
+        ));
+        let with_default = actions("ALTER TABLE T MODIFY (FLAG DEFAULT NULL NOT NULL)");
+        let [AlterAction::ModifyColumns(items), AlterAction::Other(_)] = with_default.as_slice()
+        else {
+            panic!("not a MODIFY kept as written");
+        };
+        assert!(
+            matches!(items.as_slice(), [(_, constraints)] if constraints.len() == 1),
+            "{items:?}"
+        );
     }
 
     #[test]
@@ -1431,10 +1590,6 @@ mod tests {
         assert_eq!(
             error("CREATE TABLE T (A NUMBER(9").message,
             "this `(` is never closed"
-        );
-        assert_eq!(
-            error("ALTER TABLE T ADD CONSTRAINT X").message,
-            "expected `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` or `CHECK`, found the end of the statement"
         );
         assert_eq!(
             error("CREATE TABLE T OF ADDRESS_T").message,
@@ -1720,7 +1875,7 @@ mod catalog {
                 "ALTER TABLE NOPE ADD CONSTRAINT X PRIMARY KEY (A)",
                 "ALTER TABLE T ADD CONSTRAINT T_PK PRIMARY KEY (C)",
                 "ALTER TABLE T ENABLE CONSTRAINT GHOST",
-                "ALTER TABLE T DROP CONSTRAINT T_PK",
+                "ALTER TABLE T DROP CONSTRAINT GONE",
                 "CREATE UNIQUE INDEX T_FX ON T (UPPER(A))",
                 "CREATE TABLE NOKEY (K NUMBER)",
                 "ALTER TABLE T ADD CONSTRAINT T_FK FOREIGN KEY (A) REFERENCES NOKEY",
@@ -1736,7 +1891,7 @@ mod catalog {
                 "3: ALTER TABLE names table NOPE, which no CREATE TABLE in the input defines",
                 "4: constraint T_PK names column C of T, which the table doesn't have",
                 "5: constraint GHOST of T is changed, but no statement adds it",
-                "6: ALTER TABLE T DROP CONSTRAINT T_PK: not followed",
+                "6: constraint GONE of T is dropped, but no statement adds it",
                 "7: unique index T_FX has an expression, so it is not checked",
                 "9: constraint T_FK references NOKEY, which has no primary key",
                 "10: constraint T_FK2 references NOKEY, which has no primary key or unique constraint on those columns",

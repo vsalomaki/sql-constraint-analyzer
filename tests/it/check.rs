@@ -60,6 +60,11 @@ fn expected(findings: &[Finding], load_order: bool) -> BTreeSet<Finding> {
 fn assert_clean(report: &Report, at: &str) {
     assert!(report.errors.is_empty(), "{at}: {:?}", report.errors);
     assert!(report.catalog.is_empty(), "{at}: {:?}", report.catalog);
+    assert!(
+        report.altered_tables.is_empty(),
+        "{at}: {:?}",
+        report.altered_tables
+    );
 }
 
 /// Findings in one set but not the other, for a readable failure.
@@ -847,6 +852,55 @@ fn an_identity_takes_values_after_drop_identity() {
             "{drop}"
         );
     }
+}
+
+/// Constraints an `ALTER TABLE` drops, relaxes or disables before the rows judge none of them, and the ones it
+/// enables by their kind, or gives a NOT NULL beside a `DEFAULT`, judge the rows after it, as Oracle does.
+#[test]
+fn constraints_follow_the_alter_table_forms_that_name_them() {
+    use FindingKind::{DuplicateKey, NotNull};
+    let table = "CREATE TABLE T (ID NUMBER CONSTRAINT T_PK PRIMARY KEY, CODE VARCHAR2(5) UNIQUE, \
+                 FLAG CHAR(1) NOT NULL);\n";
+    for alter in [
+        "ALTER TABLE T DROP CONSTRAINT T_PK;\nALTER TABLE T DROP UNIQUE (CODE);\nALTER TABLE T MODIFY (FLAG NULL);\n",
+        "ALTER TABLE T DROP PRIMARY KEY;\nALTER TABLE T DISABLE UNIQUE (CODE);\nALTER TABLE T MODIFY FLAG NULL;\n",
+    ] {
+        let (_, findings) = check_sql(
+            &format!(
+                "{table}{alter}INSERT INTO T VALUES (1, 'a', NULL);\nINSERT INTO T VALUES (1, 'a', 'Y');\n"
+            ),
+            false,
+        );
+        assert_eq!(findings, [], "{alter}");
+    }
+    let (_, findings) = check_sql(
+        "CREATE TABLE P (ID NUMBER PRIMARY KEY, CODE NUMBER);\nALTER TABLE P DROP PRIMARY KEY;\n\
+         ALTER TABLE P ADD PRIMARY KEY (CODE);\nCREATE TABLE C (V NUMBER REFERENCES P);\n\
+         INSERT INTO P VALUES (1, 10);\nINSERT INTO C VALUES (10);\n",
+        false,
+    );
+    assert_eq!(
+        findings,
+        [],
+        "a foreign key references the primary key that replaced a dropped one"
+    );
+    let report = run_script(
+        "CREATE TABLE B (ID NUMBER, CODE VARCHAR2(5), FLAG CHAR(1));\n\
+         ALTER TABLE B ADD PRIMARY KEY (ID) DISABLE;\nALTER TABLE B ADD UNIQUE (CODE) DISABLE;\n\
+         ALTER TABLE B ENABLE PRIMARY KEY;\nALTER TABLE B ENABLE VALIDATE UNIQUE (CODE);\n\
+         ALTER TABLE B MODIFY (FLAG DEFAULT 'N' NOT NULL);\n\
+         INSERT INTO B VALUES (1, 'x', NULL);\nINSERT INTO B VALUES (2, 'y', 'Y');\n\
+         INSERT INTO B VALUES (2, 'z', 'Y');\nINSERT INTO B VALUES (3, 'y', 'Y');\nCOMMIT;\n",
+        false,
+    );
+    let (findings, errors, _) = outcome(&report);
+    assert_eq!(
+        (findings, errors),
+        (
+            vec![(NotNull, 7), (DuplicateKey, 9), (DuplicateKey, 10)],
+            vec![]
+        )
+    );
 }
 
 /// Each constraint's rows the check can't verify.

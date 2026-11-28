@@ -81,6 +81,16 @@
     },
     {
       "kind": "duplicate_key",
+      "constraint": "HR.TAGS_KIND_UK",
+      "table": "HR.TAGS",
+      "columns": ["KIND"],
+      "file": "hr/hr_plants.sql",
+      "line": 23,
+      "key": ["x"],
+      "first": { "file": "hr/hr_plants.sql", "line": 21 }
+    },
+    {
+      "kind": "duplicate_key",
       "constraint": "CO.ORDER_ITEMS_PK",
       "table": "CO.ORDER_ITEMS",
       "columns": ["ORDER_ID", "LINE_ITEM_ID"],
@@ -137,6 +147,7 @@
       { "file": "hr/hr_plants.sql", "line": 4 },
       { "file": "hr/hr_plants.sql", "line": 5 },
       { "file": "hr/hr_plants.sql", "line": 7 },
+      { "file": "hr/hr_plants.sql", "line": 23 },
       { "file": "co/co_plants.sql", "line": 3 },
       { "file": "co/co_plants.sql", "line": 4 },
       { "file": "co/co_plants.sql", "line": 5 },
@@ -148,6 +159,7 @@
       { "file": "hr/hr_plants.sql", "line": 2 },
       { "file": "hr/hr_plants.sql", "line": 3 },
       { "file": "hr/hr_plants.sql", "line": 5 },
+      { "file": "hr/hr_plants.sql", "line": 23 },
       { "file": "co/co_plants.sql", "line": 3 },
       { "file": "co/co_plants.sql", "line": 4 },
       { "file": "co/co_plants.sql", "line": 5 },

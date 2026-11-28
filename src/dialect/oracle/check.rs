@@ -132,7 +132,7 @@ impl Schemas {
     }
 }
 
-/// The tables of Oracle's HR and CO sample schemas, and the one HR's plants create.
+/// The tables of Oracle's HR and CO sample schemas, and the ones HR's plants create.
 const SAMPLE_TABLES: &[&str] = &[
     "HR.REGIONS",
     "HR.COUNTRIES",
@@ -142,6 +142,7 @@ const SAMPLE_TABLES: &[&str] = &[
     "HR.EMPLOYEES",
     "HR.JOB_HISTORY",
     "HR.BADGES",
+    "HR.TAGS",
     "CO.CUSTOMERS",
     "CO.STORES",
     "CO.PRODUCTS",

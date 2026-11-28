@@ -34,6 +34,20 @@ pub(super) struct At {
     pub line: u64,
 }
 
+impl At {
+    /// Where `row`, of a statement in the file at `file` that runs at `statement`, runs.
+    pub(super) fn row(file: usize, statement: RunAt, row: &InsertRow) -> Self {
+        Self {
+            file,
+            run: RunAt {
+                offset: row.span.start,
+                ..statement
+            },
+            line: row.line,
+        }
+    }
+}
+
 /// One constraint's keys, by hash, with each key's first row.
 type KeyMap = FxMap<u128, First>;
 
@@ -121,6 +135,9 @@ pub(super) struct Holders {
     /// Tables that may hold a row the database rejects for a constraint the check couldn't decide: a duplicate there
     /// may rest on a row that isn't there.
     pub undecided: BTreeSet<String>,
+    /// Tables with a row the check judged by another table than the row met, and every table below or beside one as
+    /// for `undecided`: no finding there is sure.
+    pub altered: BTreeSet<String>,
 }
 
 /// A foreign key value with no parent row yet.
@@ -177,6 +194,8 @@ pub(super) struct Checker<'a> {
     undecided: FxSet<TableId>,
     /// Tables whose rows share an insert, which the database takes or rejects whole.
     together: FxSet<(TableId, TableId)>,
+    /// Tables with a row that met the table otherwise than the catalog holds it: see [`Table::differs_for`].
+    altered: FxSet<TableId>,
     pending: Vec<Pending>,
     findings: Vec<Finding>,
     unverifiable: FxMap<(TableId, usize), Undecided>,
@@ -207,6 +226,7 @@ impl<'a> Checker<'a> {
             removed: FxSet::default(),
             undecided: FxSet::default(),
             together: FxSet::default(),
+            altered: FxSet::default(),
             pending: Vec::new(),
             findings: Vec::new(),
             unverifiable: FxMap::default(),
@@ -288,6 +308,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A row of `table` ran `at`: the catalog may judge it by another table than it met. A reference row is already
+    /// in the database, whatever table it met.
+    pub(super) fn met(&mut self, id: TableId, table: &Table, at: RunAt, reference: bool) {
+        if !reference && table.differs_for(at) {
+            self.altered.insert(id);
+        }
+    }
+
     /// A structure finding, or nothing for a reference row.
     pub(super) fn structure(&mut self, finding: Finding, reference: bool) {
         if !reference {
@@ -298,9 +326,11 @@ impl<'a> Checker<'a> {
     /// Checks one statement's matched rows. All its keys go in before any of its foreign keys are looked up, since
     /// the database checks immediate constraints once the whole statement has run. A reference row only fills the
     /// key maps, so other rows can find their parents.
+    /// `unmatched` holds the tables of the statement's rows with a structure error that didn't reject it.
     pub(super) fn statement(
         &mut self,
         rows: &[(Row<'_>, &InsertRow<'_>, At)],
+        unmatched: &[TableId],
         encoding: Encoding,
         reference: bool,
     ) {
@@ -311,7 +341,11 @@ impl<'a> Checker<'a> {
         if reference {
             return;
         }
-        let mut tables: Vec<TableId> = rows.iter().map(|(matched, _, _)| matched.table).collect();
+        let mut tables: Vec<TableId> = rows
+            .iter()
+            .map(|(matched, _, _)| matched.table)
+            .chain(unmatched.iter().copied())
+            .collect();
         tables.sort_unstable();
         tables.dedup();
         for (i, &a) in tables.iter().enumerate() {
@@ -341,6 +375,7 @@ impl<'a> Checker<'a> {
             return Vec::new();
         };
         *self.rows.entry(matched.table).or_default() += 1;
+        self.met(matched.table, table, at.run, reference);
         let read = self.read.get(&matched.table);
         let literals: Vec<Literal<'v>> = table
             .columns
@@ -759,34 +794,32 @@ impl<'a> Checker<'a> {
                 Some(self.catalog.display(&self.catalog.table(*table)?.name))
             })
             .collect();
+        // A table with an ALTER the catalog doesn't follow is altered with or without rows: a `CASCADE` reaches below it.
+        let unfollowed = self
+            .catalog
+            .ids()
+            .filter(|&id| self.catalog.table(id).is_some_and(|t| t.unfollowed));
         Holders {
             rows,
             uncertain,
             undecided: self.undecided_tables(),
+            altered: self.below(self.altered.iter().copied().chain(unfollowed)),
         }
     }
 
     /// The tables with a row whose foreign key the checker couldn't decide, every table below one through foreign
     /// keys, and every table that shares an insert with one, by name.
     fn undecided_tables(&self) -> BTreeSet<String> {
+        self.below(self.undecided.iter().copied())
+    }
+
+    /// The `tables`, every table below one through foreign keys, and every table that shares an insert with one, by
+    /// name.
+    fn below(&self, tables: impl Iterator<Item = TableId>) -> BTreeSet<String> {
         let catalog = self.catalog;
-        let mut edges: Vec<(TableId, TableId)> = Vec::new();
-        for child in catalog.ids() {
-            let constraints = catalog
-                .table(child)
-                .map_or(&[][..], |t| t.constraints.as_slice());
-            for constraint in constraints {
-                if let Kind::ForeignKey {
-                    parent: Parent::Key { table, .. },
-                    ..
-                } = &constraint.kind
-                {
-                    edges.push((*table, child));
-                }
-            }
-        }
+        let mut edges = catalog.links().to_vec();
         edges.extend(self.together.iter().flat_map(|&(a, b)| [(a, b), (b, a)]));
-        reach(self.undecided.iter().copied(), &edges)
+        reach(tables, &edges)
             .into_iter()
             .filter_map(|id| Some(catalog.display(&catalog.table(id)?.name)))
             .collect()

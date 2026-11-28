@@ -125,7 +125,15 @@ catalog, checks, reporting, fixing, the generator's model, rows and plants) neve
     parent key it can't know, an unknown value, an empty parent table or one no input defines) or for a key or NOT
     NULL over a virtual column, whose value the check doesn't compute; in any table below such a table, or in one
     sharing an `INSERT ALL` with one: left for review, since the row holding the key may not exist. Only duplicates
-    wait; a missing parent the check is sure of is still acted on.
+    wait; a missing parent the check is sure of is still acted on;
+  - any finding in an altered table, in any table below one or sharing an `INSERT ALL` with one: left for review,
+    since the catalog may judge a row there by a table other than the one the row met. A table is altered by an
+    `ALTER TABLE` the catalog doesn't follow, with or without rows (`RENAME COLUMN`, `DROP COLUMN`, a `DEFAULT`,
+    `CASCADE`, `KEEP INDEX` or `DROP INDEX`, since it doesn't track which unique index backs a key, …; an unfollowed
+    drop leaves the key in place), or by a row before one whose change the end state applies to earlier rows too (an
+    added column; a constraint dropped, disabled or made nullable). A structure error there rejects no statement.
+    `DROP CONSTRAINT`, `DROP PRIMARY KEY`, `DROP UNIQUE (…)`, `MODIFY (c NULL)` and `ENABLE` / `DISABLE` of a key by
+    its kind are followed; the rows after them stay fixable.
 - **Refused:** an input with an insert the checker couldn't parse. The runner runs it, so which rows exist is unknown,
   and a fix could remove a row the database keeps: a child of an unread row, the duplicate of a row the database
   rejects, a row in the same `INSERT ALL` as one. The check still runs, and a child whose parent table has such rows
@@ -209,8 +217,8 @@ catalog, checks, reporting, fixing, the generator's model, rows and plants) neve
   (`README.md` there says how). Oracle Free loads both without an error. They have no violations; CO leaves INVENTORY's
   key to its identity column, so that key can't be checked. `hr_plants.sql` and `co_plants.sql` plant rows after
   them that break each kind `fix` acts on, CO's with a cascade, and HR's an `INSERT ALL` one clause's unknown column
-  rejects whole and a table with a virtual key and a `GENERATED ALWAYS` identity column, with rows that give each a
-  value; `order.txt` and the hand-written `expected.json` make the folder an export like the generator's,
+  rejects whole, a table with a virtual key and a `GENERATED ALWAYS` identity column, with rows that give each a
+  value, and a table whose constraints `ALTER TABLE` drops, relaxes and enables by kind before its rows; `order.txt` and the hand-written `expected.json` make the folder an export like the generator's,
   which the manifest tests and `make oracle-check` run on.
   `sqlcl/` (`make sample-sqlcl-fixtures`) is both schemas loaded into Oracle Free and exported again by SQLcl in
   SQL Developer's separate-files layout, one folder per schema with `order.txt` and `counts.csv`; the object list

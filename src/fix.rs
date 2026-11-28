@@ -998,6 +998,7 @@ const CROWDED: &str = "the line holds several rows, so the fix can't tell which"
 const UNDECIDED: &str =
     "its table may hold a row the database rejects for a constraint the check couldn't decide";
 
+const ALTERED: &str = "an ALTER TABLE changed its table, or one above it, in a way the check can't apply to every row";
 const PAST_LIMIT: &str = "the fix reached its round limit (--max-rounds) before this row's round";
 
 /// Once the rounds reach their limit: what the fix leaves, which is every finding it would act on.
@@ -1247,6 +1248,13 @@ fn targets<'a>(
     let mut groups: BTreeMap<_, Vec<&Finding>> = BTreeMap::new();
     let mut left = Vec::new();
     for finding in findings.iter().filter(|f| acted_on(f.kind, policy)) {
+        if report.altered_tables.contains(&finding.table) {
+            left.push(Left {
+                finding: finding.clone(),
+                why: ALTERED,
+            });
+            continue;
+        }
         if keep_last && finding.kind == FindingKind::DuplicateKey {
             // The columns tell unnamed constraints apart; no two keys of a table have the same columns.
             let constraint = (&finding.table, &finding.constraint, &finding.columns);
