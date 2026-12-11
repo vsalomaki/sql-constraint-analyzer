@@ -63,8 +63,10 @@ is declared, and `--load-order` judges rows in that order. Name the main inputs 
 - `--schema PATHS` adds DDL files read before everything else. `--reference PATHS` adds another schema's DDL and
   data, which supply parent keys and are not checked themselves. Both take every value that follows, so give them
   last or write `--schema=FILE`.
-- `--encoding windows-1252` reads files that aren't UTF-8. `--runner sqlcl` splits statements as SQLcl and SQL
-  Developer do, at any `;` outside strings and comments; the default follows SQL\*Plus.
+- `--encoding windows-1252` reads files that aren't UTF-8. Text that isn't valid in the encoding is a value the check
+  can't know, so `fix` doesn't act on it, and the run warns at the first such line of each file. `--runner sqlcl`
+  splits statements as SQLcl and SQL Developer do, at any `;` outside strings and comments; the default follows
+  SQL\*Plus.
 
 `sqlca inputs` takes the same options and shows what a run would read: each file's position, role, size and why it
 is there, as text or `--format json`.

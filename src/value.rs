@@ -21,6 +21,8 @@ pub enum Literal<'a> {
     },
     /// A value the checker can't know, such as `SYSDATE` or a sequence; the reason, for the warning.
     Unknown(String),
+    /// Text whose bytes aren't valid in the input's encoding: the file may be in another one, and the value is unknown.
+    Undecodable,
 }
 
 impl Literal<'_> {
@@ -32,6 +34,7 @@ impl Literal<'_> {
             Self::Date(days) => Literal::Date(days),
             Self::Timestamp { seconds, nanos } => Literal::Timestamp { seconds, nanos },
             Self::Unknown(reason) => Literal::Unknown(reason),
+            Self::Undecodable => Literal::Undecodable,
         }
     }
 }
@@ -64,7 +67,7 @@ impl Canonical<'_> {
 pub fn canonical<'a>(literal: &'a Literal<'_>, column: &DataType, rules: &Rules) -> Canonical<'a> {
     let value = match literal {
         Literal::Null => return Canonical::Null,
-        Literal::Unknown(_) => return Canonical::Unknown,
+        Literal::Unknown(_) | Literal::Undecodable => return Canonical::Unknown,
         Literal::Text(text) if text.is_empty() && rules.empty_string_is_null => {
             return Canonical::Null;
         }

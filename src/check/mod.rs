@@ -95,6 +95,12 @@ pub enum Warning {
         column: String,
         count: u64,
     },
+    /// A file with values a check reads whose bytes aren't valid in `encoding`, from `line` on; they are unknown.
+    Undecodable {
+        file: String,
+        line: u64,
+        encoding: Encoding,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -398,7 +404,7 @@ pub fn run_without(
     let catalog = &schema.catalog;
     let mut report = schema.report.clone();
     let in_rows_pass = |f: &InputFile| f.role != Role::Schema;
-    let mut checker = rows::Checker::new(catalog, options.dialect, options.load_order, &names);
+    let mut checker = rows::Checker::new(catalog, options, &names);
     let mut not_followed = Vec::new();
     let mut unread_inserts = Vec::new();
     let mut unused = 0;
@@ -457,7 +463,7 @@ pub fn run_without(
                     }
                     // The database rejects the whole statement, so none of its rows exists.
                     if !rejected {
-                        checker.statement(&matched, &unmatched, options.encoding, reference);
+                        checker.statement(&matched, &unmatched, reference);
                     }
                 }
                 Statement::Skipped(Skip::NotFollowed(what)) => {

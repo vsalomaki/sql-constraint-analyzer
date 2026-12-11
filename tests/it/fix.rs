@@ -9,6 +9,7 @@ use sqlca::check::{self, Options};
 use sqlca::finding::{FindingKind, Location};
 use sqlca::fix::{self, FixReport, Policy};
 use sqlca::input::{InputFile, OrderSource, Role};
+use sqlca::source::Encoding;
 
 use crate::fixtures::{self, Nulled, inputs};
 
@@ -3077,5 +3078,124 @@ fn removing_a_parent_whose_key_the_check_cant_know_takes_the_next_round() {
         report.output.findings.is_empty(),
         "{:#?}",
         report.output.findings
+    );
+}
+
+/// `bytes` as one data file, fixed into a fresh folder.
+#[expect(clippy::unwrap_used, reason = "a folder that fails fails the test")]
+fn fix_bytes(bytes: &[u8], options: &Options, policy: Policy) -> FixReport {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sql");
+    fs::write(&path, bytes).unwrap();
+    let files = [InputFile {
+        path,
+        role: Role::Data,
+        bytes: u64::try_from(bytes.len()).unwrap(),
+        order: OrderSource::Given,
+        includes: Vec::new(),
+    }];
+    let (_out, report) = run_with(&files, options, policy, false);
+    assert_restores(&files, &report);
+    report
+}
+
+fn windows_1252() -> Options {
+    Options {
+        encoding: Encoding::Windows1252,
+        ..Options::default()
+    }
+}
+
+/// Each case: Windows-1252 text in a key, written so that Oracle, loading it as Windows-1252, rejects line 3 as a
+/// duplicate of line 2 and keeps lines 4 and 5.
+const UNDECODABLE: [(&str, &[u8]); 3] = [
+    (
+        "a literal",
+        b"CREATE TABLE T (ID NUMBER PRIMARY KEY, NAME VARCHAR2(20) UNIQUE);\n\
+        Insert into T values (1,'M\xE4ki');\n\
+        Insert into T values (2,'M\xE4ki');\n\
+        Insert into T values (2,'x');\n\
+        Insert into T values (3,'M\xF6ki');\n\
+        COMMIT;\n",
+    ),
+    (
+        "a function's argument",
+        b"CREATE TABLE T (ID NUMBER PRIMARY KEY, NAME VARCHAR2(20) UNIQUE);\n\
+        Insert into T values (1,UPPER('M\xE4ki'));\n\
+        Insert into T values (2,UPPER('M\xE4ki'));\n\
+        Insert into T values (2,'x');\n\
+        Insert into T values (3,UPPER('M\xF6ki'));\n\
+        COMMIT;\n",
+    ),
+    (
+        "a default",
+        b"CREATE TABLE T (ID NUMBER PRIMARY KEY, NAME VARCHAR2(20) DEFAULT UPPER('M\xE4ki') UNIQUE);\n\
+        Insert into T (ID) values (1);\n\
+        Insert into T (ID) values (2);\n\
+        Insert into T values (2,'x');\n\
+        Insert into T values (3,'M\xF6ki');\n\
+        COMMIT;\n",
+    ),
+];
+
+/// Text the encoding can't decode is unknown: the fix acts on no key over it, and leaves its table's other duplicates
+/// for review, since the database may reject a row as a duplicate of such text, and the row then holds none of its
+/// keys.
+#[test]
+fn duplicates_in_a_table_with_text_the_encoding_cant_decode_are_left_for_review() {
+    for (case, script) in UNDECODABLE {
+        for policy in [Policy::default(), keep_last()] {
+            let report = fix_bytes(script, &Options::default(), policy);
+            let at = format!("{case}, {policy:?}");
+            assert!(report.removed.is_empty(), "{at}: {:?}", report.removed);
+            assert!(
+                report
+                    .left
+                    .iter()
+                    .any(|l| l.finding.kind == FindingKind::DuplicateKey
+                        && l.why.contains("couldn't decide")),
+                "{at}: {:?}",
+                report.left
+            );
+            assert!(
+                report
+                    .input
+                    .warnings
+                    .iter()
+                    .any(|w| matches!(w, check::Warning::Undecodable { line: 2, .. })),
+                "{at}: {:?}",
+                report.input.warnings
+            );
+        }
+    }
+    let (_, literal) = UNDECODABLE[0];
+    let report = fix_bytes(literal, &windows_1252(), Policy::default());
+    let removed: Vec<u64> = report.removed.iter().map(|r| r.line).collect();
+    assert_eq!(removed, [3]);
+}
+
+/// The Windows-1252 export fixed as UTF-8 removes no row that fixing it as Windows-1252 keeps.
+#[test]
+fn an_export_fixed_in_another_encoding_removes_no_row_its_own_keeps() {
+    let root = fixtures::with_manifests()
+        .into_iter()
+        .find(|root| fixtures::manifest(root).options.encoding == Encoding::Windows1252)
+        .unwrap();
+    let files = inputs(&root);
+    let removed = |options: &Options| -> BTreeSet<(String, u64)> {
+        let (_out, report) = run(&files, options);
+        report
+            .removed
+            .iter()
+            .flat_map(|r| r.rows.iter().map(|line| (r.file.clone(), *line)))
+            .collect()
+    };
+    let own = removed(&windows_1252());
+    let other = removed(&Options::default());
+    assert!(!own.is_empty());
+    assert!(
+        other.is_subset(&own),
+        "{:?}",
+        other.difference(&own).collect::<Vec<_>>()
     );
 }

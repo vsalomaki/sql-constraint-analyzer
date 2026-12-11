@@ -122,8 +122,9 @@ catalog, checks, reporting, fixing, the generator's model, rows and plants) neve
   - load-order findings, since the row is valid in the end state; `fix` never reorders statements;
   - a key resting on an assumed value, and a row on a line holding several rows, both left for review;
   - a duplicate in a table that may hold a row the database rejects for a foreign key the check couldn't decide (a
-    parent key it can't know, an unknown value, an empty parent table or one no input defines) or for a key or NOT
-    NULL over a virtual column, whose value the check doesn't compute; in any table below such a table, or in one
+    parent key it can't know, an unknown value, an empty parent table or one no input defines), for a key or NOT
+    NULL over a virtual column, whose value the check doesn't compute, or for a key over text that isn't valid in the
+    given encoding, which may be another row's value in the file's own; in any table below such a table, or in one
     sharing an `INSERT ALL` with one: left for review, since the row holding the key may not exist. Only duplicates
     wait; a missing parent the check is sure of is still acted on;
   - any finding in an altered table, in any table below one or sharing an `INSERT ALL` with one: left for review,

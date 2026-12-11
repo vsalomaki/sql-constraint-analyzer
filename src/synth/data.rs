@@ -1075,8 +1075,14 @@ fn dept_name(d: u64) -> String {
 fn emp_id(e: u64) -> u64 {
     1000 + e
 }
+/// Employees 6 and 7 of every 20 have addresses that differ only in a letter outside ASCII: two keys, which a file
+/// read in another encoding than its own can make one.
 fn email(e: u64) -> String {
-    format!("user{e}@example.com")
+    match e % 20 {
+        6 => format!("mäki{e}@example.com"),
+        7 => format!("möki{}@example.com", e - 1),
+        _ => format!("user{e}@example.com"),
+    }
 }
 fn project_code(p: u64) -> String {
     format!("P{p:05}")

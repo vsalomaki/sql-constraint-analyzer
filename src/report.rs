@@ -402,6 +402,15 @@ fn warning(warning: &Warning) -> String {
             "{count} values of {table}.{column} are dates written as text, read as YYYY-MM-DD; findings that depend \
              on them are marked"
         ),
+        Warning::Undecodable {
+            file,
+            line,
+            encoding,
+        } => format!(
+            "{file}:{line}: text that isn't valid {}, so the check can't know its values (is the file in another \
+             encoding? give it with --encoding)",
+            encoding.name()
+        ),
     }
 }
 
