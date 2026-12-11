@@ -7,8 +7,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use xxhash_rust::xxh3::Xxh3;
 
-use super::Warning;
 use super::structure::Row;
+use super::{Options, Warning};
 use crate::catalog::{Catalog, Column, Constraint, Kind, Lookup, Parent, Table, TableId};
 use crate::dialect::{DialectId, Rules, UniqueNulls};
 use crate::finding::{Finding, FindingKind, Location};
@@ -176,6 +176,7 @@ pub(super) struct Checker<'a> {
     dialect: DialectId,
     rules: &'static Rules,
     load_order: bool,
+    encoding: Encoding,
     /// File names by position, as findings show them.
     files: &'a [String],
     keys: FxMap<(TableId, usize), KeyMap>,
@@ -201,22 +202,20 @@ pub(super) struct Checker<'a> {
     unverifiable: FxMap<(TableId, usize), Undecided>,
     no_parent: FxMap<(TableId, usize), u64>,
     dates: FxMap<(TableId, usize), u64>,
+    /// By file position: the first line with a value `encoding` can't decode.
+    undecodable: FxMap<usize, u64>,
     /// By table: whether some constraint reads each column.
     read: FxMap<TableId, Vec<bool>>,
 }
 
 impl<'a> Checker<'a> {
-    pub(super) fn new(
-        catalog: &'a Catalog,
-        dialect: DialectId,
-        load_order: bool,
-        files: &'a [String],
-    ) -> Self {
+    pub(super) fn new(catalog: &'a Catalog, options: &Options, files: &'a [String]) -> Self {
         Self {
             catalog,
-            dialect,
-            rules: dialect.rules(),
-            load_order,
+            dialect: options.dialect,
+            rules: options.dialect.rules(),
+            load_order: options.load_order,
+            encoding: options.encoding,
             files,
             keys: FxMap::default(),
             unchecked: FxMap::default(),
@@ -232,6 +231,7 @@ impl<'a> Checker<'a> {
             unverifiable: FxMap::default(),
             no_parent: FxMap::default(),
             dates: FxMap::default(),
+            undecodable: FxMap::default(),
             read: catalog
                 .ids()
                 .filter_map(|id| Some((id, catalog.table(id)?.read_columns())))
@@ -331,12 +331,11 @@ impl<'a> Checker<'a> {
         &mut self,
         rows: &[(Row<'_>, &InsertRow<'_>, At)],
         unmatched: &[TableId],
-        encoding: Encoding,
         reference: bool,
     ) {
         let literals: Vec<Vec<Literal<'_>>> = rows
             .iter()
-            .map(|(matched, row, at)| self.own_checks(matched, row, *at, encoding, reference))
+            .map(|(matched, row, at)| self.own_checks(matched, row, *at, reference))
             .collect();
         if reference {
             return;
@@ -367,7 +366,6 @@ impl<'a> Checker<'a> {
         matched: &Row<'v>,
         row: &InsertRow<'_>,
         at: At,
-        encoding: Encoding,
         reference: bool,
     ) -> Vec<Literal<'v>> {
         let catalog = self.catalog;
@@ -386,13 +384,16 @@ impl<'a> Checker<'a> {
                 let expr = value.map(|v| &v.expr);
                 let read = read.and_then(|r| r.get(position)).copied().unwrap_or(true);
                 if read || may_be_date_text(column, expr) {
-                    self.literal(column, expr, encoding)
+                    self.literal(column, expr)
                 } else {
                     // No check reads it.
                     Literal::Unknown(String::new())
                 }
             })
             .collect();
+        if literals.contains(&Literal::Undecodable) {
+            self.undecodable.entry(at.file).or_insert(row.line);
+        }
         if !reference {
             for (position, (column, literal)) in table.columns.iter().zip(&literals).enumerate() {
                 if value::assumption(literal, column.data_type.family).is_some() {
@@ -407,12 +408,8 @@ impl<'a> Checker<'a> {
 
     /// The value a column gets: the row's, or the column's default where the row leaves it out, writes `DEFAULT`, or
     /// writes NULL into a `DEFAULT ON NULL` column. A row giving a virtual column a value never gets here.
-    fn literal<'v>(
-        &self,
-        column: &Column,
-        expr: Option<&Expr<'v>>,
-        encoding: Encoding,
-    ) -> Literal<'v> {
+    fn literal<'v>(&self, column: &Column, expr: Option<&Expr<'v>>) -> Literal<'v> {
+        let encoding = self.encoding;
         let default = || match (&column.default, column.generated) {
             (_, Some(Generated::Virtual)) => {
                 Literal::Unknown("a virtual column's value".to_owned())
@@ -506,11 +503,13 @@ impl<'a> Checker<'a> {
             if parts.contains(&Canonical::Unknown) {
                 self.doubt.entry((id, position)).or_default().unknown = true;
                 if !reference && Self::applies(constraint, at) {
-                    let computed = columns
-                        .iter()
-                        .any(|&c| table.columns.get(c).is_some_and(Column::is_virtual));
-                    if computed {
-                        // The database may reject the row for this key, and then the row holds none of its keys.
+                    // A virtual column's value, or text in another encoding, may equal another row's: the database
+                    // may reject the row for this key, and then the row holds none of its keys.
+                    let may_equal = columns.iter().any(|&c| {
+                        table.columns.get(c).is_some_and(Column::is_virtual)
+                            || literals.get(c) == Some(&Literal::Undecodable)
+                    });
+                    if may_equal {
                         self.undecided.insert(id);
                     }
                     self.undecided((id, position), columns, literals);
@@ -585,12 +584,16 @@ impl<'a> Checker<'a> {
     }
 
     fn undecided(&mut self, key: (TableId, usize), columns: &[usize], literals: &[Literal]) {
+        let encoding = self.encoding;
         self.count_unverifiable(key, || {
             columns
                 .iter()
                 .filter_map(|&c| literals.get(c))
                 .find_map(|l| match l {
                     Literal::Unknown(reason) => Some(reason.clone()),
+                    Literal::Undecodable => {
+                        Some(format!("text that isn't valid {}", encoding.name()))
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| "a value its column's type can't hold".to_owned())
@@ -892,6 +895,13 @@ impl<'a> Checker<'a> {
                     count,
                 });
             }
+        }
+        for (&file, &line) in &self.undecodable {
+            warnings.push(Warning::Undecodable {
+                file: self.file(file),
+                line,
+                encoding: self.encoding,
+            });
         }
         warnings.sort();
         warnings

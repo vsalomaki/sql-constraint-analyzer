@@ -11,7 +11,7 @@ app/data/DEPARTMENTS.sql:12: missing parent for APP.DEPARTMENTS_MANAGER_FK: MANA
 app/data/EMPLOYEES.sql:5: missing parent for APP.EMPLOYEES_DEPT_FK: DEPT_ID='-1'
 app/data/EMPLOYEES.sql:8: missing parent for APP.EMPLOYEES_MANAGER_FK: MANAGER_ID='-2'
 app/data/EMPLOYEES.sql:11: duplicate key APP.EMPLOYEES_PK: EMP_ID='1005', first at app/data/EMPLOYEES.sql:10
-app/data/EMPLOYEES.sql:14: duplicate key APP.EMPLOYEES_EMAIL_UIX: EMAIL='user7@example.com', first at app/data/EMPLOYEES.sql:13
+app/data/EMPLOYEES.sql:14: duplicate key APP.EMPLOYEES_EMAIL_UIX: EMAIL='möki6@example.com', first at app/data/EMPLOYEES.sql:13
 app/data/EMPLOYEES.sql:17: NULL in NOT NULL column APP.EMPLOYEES.EMAIL
 app/data/EMPLOYEES.sql:19: NULL in NOT NULL column APP.EMPLOYEES.EMAIL
 app/data/EMPLOYEES.sql:23: unknown column EMAIL_ADDR in APP.EMPLOYEES

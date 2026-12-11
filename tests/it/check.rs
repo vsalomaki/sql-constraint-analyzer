@@ -65,6 +65,19 @@ fn assert_clean(report: &Report, at: &str) {
         "{at}: {:?}",
         report.altered_tables
     );
+    assert_eq!(undecodable(report), [], "{at}");
+}
+
+/// The files and first lines with text the encoding can't decode.
+fn undecodable(report: &Report) -> Vec<(String, u64)> {
+    report
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            check::Warning::Undecodable { file, line, .. } => Some((file.clone(), *line)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Findings in one set but not the other, for a readable failure.
@@ -432,14 +445,25 @@ mod generated {
 }
 
 /// The report of `text`, as written, checked as one data file.
+fn run_script(text: &str, load_order: bool) -> Report {
+    run_bytes(
+        text.as_bytes(),
+        &Options {
+            load_order,
+            ..Options::default()
+        },
+    )
+}
+
+/// The report of `bytes`, as written, checked as one data file.
 #[expect(
     clippy::unwrap_used,
     reason = "a script that can't be written or read fails the test"
 )]
-fn run_script(text: &str, load_order: bool) -> Report {
+fn run_bytes(bytes: &[u8], options: &Options) -> Report {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.sql");
-    fs::write(&path, text).unwrap();
+    fs::write(&path, bytes).unwrap();
     let files = [InputFile {
         path,
         role: Role::Data,
@@ -447,11 +471,7 @@ fn run_script(text: &str, load_order: bool) -> Report {
         order: OrderSource::Given,
         includes: Vec::new(),
     }];
-    let options = Options {
-        load_order,
-        ..Options::default()
-    };
-    check::run(&files, &options).unwrap()
+    check::run(&files, options).unwrap()
 }
 
 /// The findings and report of a script given as text, as one data file.
@@ -1059,4 +1079,97 @@ fn a_wildcard_or_integer_number_has_no_precision_limit() {
             "{column}"
         );
     }
+}
+
+/// Bytes the encoding can't decode are text in another one. The check can't know the value: such rows are no
+/// duplicates, and their table is undecided. The file gets one warning, at its first such line.
+#[test]
+fn text_the_encoding_cant_decode_is_unknown() {
+    // 'Mäki', 'Möki' and 'Möki' in Windows-1252: two keys, which a lossy UTF-8 read makes one.
+    let script = b"CREATE TABLE T (NAME VARCHAR2(20) PRIMARY KEY);\n\
+        Insert into T (NAME) values ('M\xE4ki');\n\
+        Insert into T (NAME) values ('M\xF6ki');\n\
+        Insert into T (NAME) values ('M\xF6ki');\n\
+        COMMIT;\n";
+    let utf8 = run_bytes(script, &Options::default());
+    assert_eq!(utf8.findings, []);
+    let lines: Vec<u64> = undecodable(&utf8).iter().map(|(_, line)| *line).collect();
+    assert_eq!(lines, [2]);
+    assert_eq!(utf8.undecided_tables, BTreeSet::from(["T".to_owned()]));
+    let windows = run_bytes(
+        script,
+        &Options {
+            encoding: Encoding::Windows1252,
+            ..Options::default()
+        },
+    );
+    assert_eq!(undecodable(&windows), []);
+    let findings: Vec<_> = windows.findings.iter().map(|f| (f.kind, f.line)).collect();
+    assert_eq!(findings, [(FindingKind::DuplicateKey, Some(4))]);
+}
+
+/// A U+FFFD the file holds is text like any other.
+#[test]
+fn a_replacement_character_written_in_the_file_is_a_value() {
+    let (_, findings) = check_sql(
+        "CREATE TABLE T (NAME VARCHAR2(20) PRIMARY KEY);\n\
+         INSERT INTO T VALUES ('M\u{FFFD}ki');\nINSERT INTO T VALUES ('M\u{FFFD}ki');\n",
+        false,
+    );
+    assert_eq!(findings, [(FindingKind::DuplicateKey, 3, false)]);
+}
+
+/// A foreign key over text the encoding can't decode is unverifiable, and so is one whose parent key is over such
+/// text: neither is a missing parent.
+#[test]
+fn a_foreign_key_over_text_the_encoding_cant_decode_is_unverifiable() {
+    let script = b"CREATE TABLE P (NAME VARCHAR2(20) CONSTRAINT P_PK PRIMARY KEY);\n\
+        CREATE TABLE C (ID NUMBER PRIMARY KEY, PNAME VARCHAR2(20) CONSTRAINT C_FK REFERENCES P);\n\
+        CREATE TABLE D (ID NUMBER PRIMARY KEY, PNAME VARCHAR2(20) CONSTRAINT D_FK REFERENCES P);\n\
+        INSERT INTO P VALUES ('M\xE4ki');\n\
+        INSERT INTO C VALUES (1, 'M\xF6ki');\n\
+        INSERT INTO D VALUES (1, 'Virtanen');\n\
+        COMMIT;\n";
+    let utf8 = run_bytes(script, &Options::default());
+    assert_eq!(utf8.findings, []);
+    let constraints = ["P_PK", "C_FK", "D_FK"].map(|c| (Some(c.to_owned()), 1));
+    assert_eq!(unverifiable(&utf8), BTreeSet::from(constraints));
+    let windows = run_bytes(
+        script,
+        &Options {
+            encoding: Encoding::Windows1252,
+            ..Options::default()
+        },
+    );
+    let findings: Vec<_> = windows.findings.iter().map(|f| (f.kind, f.line)).collect();
+    assert_eq!(
+        findings,
+        [
+            (FindingKind::FkMissingParent, Some(5)),
+            (FindingKind::FkMissingParent, Some(6))
+        ]
+    );
+}
+
+/// The Windows-1252 export read as UTF-8: its addresses that differ only in a letter outside ASCII are unknown, so
+/// the duplicate planted among them is no finding, and every other planted finding stays.
+#[test]
+fn an_export_read_in_another_encoding_has_no_false_duplicate() {
+    let root = fixtures::with_manifests()
+        .into_iter()
+        .find(|root| fixtures::manifest(root).options.encoding == Encoding::Windows1252)
+        .unwrap();
+    let manifest = fixtures::manifest(&root);
+    let (report, found) = check(&root, Encoding::Utf8, false);
+    let ascii = |f: &Finding| f.key.iter().flatten().all(|value| value.is_ascii());
+    let expected: BTreeSet<Finding> = expected(&manifest.findings, false)
+        .into_iter()
+        .filter(ascii)
+        .collect();
+    assert!(
+        manifest.findings.iter().any(|f| !ascii(f)),
+        "a planted key outside ASCII"
+    );
+    assert!(found == expected, "{}", difference(&found, &expected));
+    assert_eq!(undecodable(&report).len(), 1, "{:?}", report.warnings);
 }

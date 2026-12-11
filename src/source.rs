@@ -53,6 +53,8 @@ pub struct Piece {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Default,
     serde::Serialize,
     serde::Deserialize,
@@ -83,5 +85,48 @@ impl Encoding {
                     .0
             }
         }
+    }
+
+    /// The text of `bytes`, or `None` when they aren't valid in this encoding.
+    pub fn decode_exact(self, bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Utf8 => std::str::from_utf8(bytes)
+                .ok()
+                .map(std::borrow::Cow::Borrowed),
+            Self::Windows1252 => {
+                encoding_rs::WINDOWS_1252.decode_without_bom_handling_and_without_replacement(bytes)
+            }
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Windows1252 => "Windows-1252",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Encoding;
+
+    #[test]
+    fn only_bytes_the_encoding_rejects_are_inexact() {
+        assert_eq!(Encoding::Utf8.decode_exact(b"M\xE4ki"), None);
+        assert_eq!(Encoding::Utf8.decode(b"M\xE4ki"), "M\u{FFFD}ki");
+        // A replacement character the file holds is text like any other.
+        assert_eq!(
+            Encoding::Utf8
+                .decode_exact("M\u{FFFD}ki".as_bytes())
+                .as_deref(),
+            Some("M\u{FFFD}ki")
+        );
+        assert_eq!(
+            Encoding::Windows1252
+                .decode_exact(b"M\xE4ki\x81")
+                .as_deref(),
+            Some("Mäki\u{81}")
+        );
     }
 }

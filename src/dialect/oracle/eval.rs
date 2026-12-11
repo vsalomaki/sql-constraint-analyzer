@@ -17,10 +17,16 @@ pub fn evaluate<'a>(expr: &Expr<'a>, encoding: Encoding) -> Literal<'a> {
             Literal::Unknown(format!("the binary floating-point literal {text}"))
         }
         Expr::Number(text) => Literal::Number(text.clone()),
-        Expr::String { bytes, .. } => Literal::Text(match bytes {
-            Cow::Borrowed(bytes) => encoding.decode(bytes),
-            Cow::Owned(bytes) => Cow::Owned(encoding.decode(bytes).into_owned()),
-        }),
+        Expr::String { bytes, .. } => match bytes {
+            Cow::Borrowed(bytes) => encoding
+                .decode_exact(bytes)
+                .map_or(Literal::Undecodable, Literal::Text),
+            Cow::Owned(bytes) => encoding
+                .decode_exact(bytes)
+                .map_or(Literal::Undecodable, |text| {
+                    Literal::Text(Cow::Owned(text.into_owned()))
+                }),
+        },
         Expr::Typed { type_name, text } => typed(type_name, text),
         Expr::Call { function, args } => call(function, args, encoding),
         Expr::Negate(inner) => negate(evaluate(inner, encoding)),
@@ -58,6 +64,7 @@ fn negate(literal: Literal<'_>) -> Literal<'_> {
         }
         Literal::Null | Literal::Text(_) => Literal::Null,
         Literal::Unknown(reason) => Literal::Unknown(reason),
+        Literal::Undecodable => Literal::Undecodable,
         _ => Literal::Unknown("a negated date".to_owned()),
     }
 }
@@ -68,9 +75,18 @@ fn call<'a>(function: &str, args: &[Expr<'a>], encoding: Encoding) -> Literal<'a
         ("TO_TIMESTAMP", [text, mask]) => convert(text, mask, Conversion::Timestamp, encoding),
         ("TO_NUMBER", [text]) => match argument(text, encoding) {
             Literal::Text(text) => Literal::Number(text),
-            literal @ (Literal::Number(_) | Literal::Null | Literal::Unknown(_)) => literal,
+            literal @ (Literal::Number(_)
+            | Literal::Null
+            | Literal::Unknown(_)
+            | Literal::Undecodable) => literal,
             _ => Literal::Unknown("TO_NUMBER of a date".to_owned()),
         },
+        _ if args
+            .iter()
+            .any(|arg| evaluate(arg, encoding) == Literal::Undecodable) =>
+        {
+            Literal::Undecodable
+        }
         _ => Literal::Unknown(format!("{function}(…)")),
     }
 }
@@ -97,6 +113,7 @@ fn convert(
 ) -> Literal<'static> {
     match (argument(text, encoding), argument(mask, encoding)) {
         (Literal::Null, _) | (_, Literal::Null) => Literal::Null,
+        (Literal::Undecodable, _) | (_, Literal::Undecodable) => Literal::Undecodable,
         (Literal::Text(text), Literal::Text(mask)) => {
             datetime(&text, &mask, conversion).unwrap_or_else(Literal::Unknown)
         }
@@ -431,6 +448,19 @@ mod tests {
             evaluate(&latin1, Encoding::Windows1252),
             Literal::Text("Mäkinen".into())
         );
+        assert_eq!(evaluate(&latin1, Encoding::Utf8), Literal::Undecodable);
+        let call = |function: &'static str, args: Vec<Expr<'static>>| Expr::Call {
+            function: function.into(),
+            args,
+        };
+        for wrapped in [
+            Expr::Negate(Box::new(latin1.clone())),
+            call("TO_NUMBER", vec![latin1.clone()]),
+            call("TO_DATE", vec![latin1.clone(), text("DD-MON-YYYY")]),
+            call("UPPER", vec![call("TRIM", vec![latin1.clone()])]),
+        ] {
+            assert_eq!(evaluate(&wrapped, Encoding::Utf8), Literal::Undecodable);
+        }
     }
 
     #[test]
